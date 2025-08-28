@@ -1,89 +1,90 @@
-#!/usr/bin/env python3
-"""
-Simple Silence Removal Pipeline
-Removes silence from audio files, keeps only non-silent segments.
-
-Usage: python silence_removal.py input.wav output.wav
-"""
-
-import sys
-import numpy as np
+import os
 import librosa
+import numpy as np
 import soundfile as sf
-import argparse
-from pathlib import Path
 
 
-def remove_silence(audio, threshold=0.01, frame_length=2048, hop_length=512):
+INPUT_DIR = "input"        
+OUTPUT_DIR = "output"   
+SR = 16000                        
+SEGMENT_SEC = 3.0                 
+NOISE_MIN = 0.01                 
+NOISE_MAX = 0.03                  
+SAVE_FORMAT = "wav"               
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ======= Helpers =======
+def reduce_noise(audio, sr):
+    
+    spec = librosa.stft(audio, n_fft=1024, hop_length=256, win_length=1024)
+    mag, phase = librosa.magphase(spec)
+    
+    noise_mag = np.percentile(mag, 25, axis=1, keepdims=True)
+    mask = mag > noise_mag
+    clean_spec = spec * mask
+    return librosa.istft(clean_spec, hop_length=256, win_length=1024)
+
+def segment_bounds(n_samples, seg_len):
    
-    
-    rms = librosa.feature.rms(y=audio, frame_length=frame_length, hop_length=hop_length)[0]
-    
-   
-    rms_normalized = rms / (np.max(rms) + 1e-8)
-    speech_frames = rms_normalized > threshold
-    
-    
-    speech_samples = []
-    for i in range(len(speech_frames)):
-        if speech_frames[i]:
-            start = i * hop_length
-            end = min(start + frame_length, len(audio))
-            speech_samples.extend(range(start, end))
-    
-   
-    if speech_samples:
-        speech_samples = sorted(set(speech_samples))
-        cleaned_audio = audio[speech_samples]
-    else:
+    for start in range(0, n_samples, seg_len):
+        end = start + seg_len
+        yield start, end
+
+def add_random_noise(x, factor):
+    noise = np.random.randn(len(x))
+    y = x + factor * noise
+    return np.clip(y, -1.0, 1.0)
+
+# ======= Main =======
+def process_file(path, out_dir):
+    # load & denoise
+    audio, _sr = librosa.load(path, sr=SR, mono=True)
+    clean = reduce_noise(audio, SR)
+
+    # segment length in samples
+    seg_len = int(SEGMENT_SEC * SR)
+
+    # build output by augmenting each segment with a small random noise
+    out = np.zeros_like(clean)
+    n = len(clean)
+
+    for start, end in segment_bounds(n, seg_len):
+        seg = clean[start:min(end, n)]
         
-        cleaned_audio = audio
-    
-    return cleaned_audio
+        if len(seg) < seg_len:
+            pad = np.zeros(seg_len - len(seg), dtype=seg.dtype)
+            seg_proc = np.concatenate([seg, pad], axis=0)
+        else:
+            seg_proc = seg
 
+        # random noise factor per segment
+        factor = np.random.uniform(NOISE_MIN, NOISE_MAX)
+        seg_noisy = add_random_noise(seg_proc, factor)
 
-def process_audio(input_path, output_path, threshold=0.01):
-    
-    
-    
-    audio, sr = librosa.load(input_path, sr=None, mono=True)
-    
-    original_duration = len(audio) / sr
-    print(f"Original: {original_duration:.2f}s")
-    
-    
-    cleaned_audio = remove_silence(audio, threshold=threshold)
-    
-    final_duration = len(cleaned_audio) / sr
-    removed_percent = (1 - final_duration / original_duration) * 100
-    
-    print(f"Final: {final_duration:.2f}s ({removed_percent:.1f}% removed)")
-    
-   
-    sf.write(output_path, cleaned_audio, sr)
+        
+        out[start:min(end, n)] = seg_noisy[:min(end, n) - start]
 
+    # save file per input
+    base = os.path.splitext(os.path.basename(path))[0]
+    out_path = os.path.join(out_dir, f"{base}_processed.{SAVE_FORMAT}")
+    sf.write(out_path, out, SR)
+    return out_path
 
 def main():
-    
-    input_file = "input.mp3"
-    output_file = "output/cleaned.wav"
-    threshold = 0.01
-    
-    input_path = Path(input_file)
-    if not input_path.exists():
-        print(f"Error: {input_file} not found")
-        sys.exit(1)
-    
-    output_path = Path(output_file)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    try:
-        process_audio(input_path, output_path, threshold)
-        print("Done!")
-    except Exception as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+    exts = {".wav", ".mp3"}
+    files = [f for f in os.listdir(INPUT_DIR) if os.path.splitext(f.lower())[1] in exts]
 
+    if not files:
+        print(f"No audio files found in '{INPUT_DIR}'. Supported: {sorted(exts)}")
+        return
+
+    for fname in files:
+        in_path = os.path.join(INPUT_DIR, fname)
+        try:
+            out_path = process_file(in_path, OUTPUT_DIR)
+            print(f"{fname} -> {out_path}")
+        except Exception as e:
+            print(f"{fname}: {e}")
 
 if __name__ == "__main__":
     main()
