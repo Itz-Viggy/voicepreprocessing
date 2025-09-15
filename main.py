@@ -6,6 +6,7 @@ import glob
 import matplotlib.pyplot as plt
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
+from sklearn.preprocessing import StandardScaler
 
 INPUT_DIR = "input"        
 OUTPUT_DIR = "output"   
@@ -37,6 +38,61 @@ def add_random_noise(x, factor):
     noise = np.random.randn(len(x))
     y = x + factor * noise
     return np.clip(y, -1.0, 1.0)
+
+# ======= Feature Weighting Algorithm =======
+class FeatureWeighter:
+    """
+    Simple algorithm to weigh good vs bad features in latent vectors.
+    """
+    
+    def __init__(self, quality_threshold=0.5):
+        self.quality_threshold = quality_threshold
+        self.feature_weights = None
+        
+    def compute_quality_score(self, audio_segment, sr=SR):
+        """Compute a single quality score for audio segment."""
+        # Signal-to-noise ratio
+        signal_power = np.mean(audio_segment ** 2)
+        noise_floor = np.percentile(np.abs(audio_segment), 10)
+        snr = 10 * np.log10(signal_power / (noise_floor ** 2 + 1e-8))
+        
+        # Spectral centroid (brightness)
+        spectral_centroid = np.mean(librosa.feature.spectral_centroid(y=audio_segment, sr=sr)[0])
+        
+        # Combine metrics into single quality score
+        quality_score = (np.clip(snr / 20.0, 0, 1) + np.clip(spectral_centroid / 4000.0, 0, 1)) / 2
+        return quality_score
+    
+    def weight_features(self, latent_vector, audio_segment=None, sr=SR):
+        """Apply quality-based weighting to latent vector."""
+        if audio_segment is not None:
+            quality_score = self.compute_quality_score(audio_segment, sr)
+            
+            # Create weights based on quality
+            if quality_score > self.quality_threshold:
+                # Good quality: amplify features
+                weights = np.ones(len(latent_vector)) * (1.0 + quality_score)
+            else:
+                # Poor quality: suppress features
+                weights = np.ones(len(latent_vector)) * quality_score
+        else:
+            # No audio segment: use uniform weights
+            weights = np.ones(len(latent_vector))
+        
+        # Apply weights
+        weighted_vector = latent_vector * weights
+        
+        return weighted_vector, weights
+    
+    def filter_by_quality(self, latent_vectors, audio_segments=None, sr=SR):
+        """Filter vectors based on quality threshold."""
+        if audio_segments is None:
+            return latent_vectors, np.ones(len(latent_vectors), dtype=bool)
+        
+        quality_scores = [self.compute_quality_score(seg, sr) for seg in audio_segments]
+        good_indices = np.array(quality_scores) >= self.quality_threshold
+        
+        return latent_vectors[good_indices], good_indices
 
 # ======= Main =======
 def process_file(path, out_dir):
@@ -73,10 +129,12 @@ def process_file(path, out_dir):
     sf.write(out_path, out, SR)
     return out_path
 
-def embed_and_plot(processed_dir=OUTPUT_DIR, per_segment=True, reducer="pca"):
-   
-
-
+def embed_and_plot(processed_dir=OUTPUT_DIR, per_segment=True, reducer="pca", use_weighting=True):
+    """Enhanced embedding with simple feature weighting."""
+    
+    # Initialize feature weighter
+    weighter = FeatureWeighter(quality_threshold=0.5)
+    
     # Collect processed audio paths
     paths = []
     for filename in os.listdir(processed_dir):
@@ -90,7 +148,10 @@ def embed_and_plot(processed_dir=OUTPUT_DIR, per_segment=True, reducer="pca"):
         return
 
     vectors = []
+    weighted_vectors = []
     labels = []
+    audio_segments = []
+    quality_scores = []
 
     # Embedding params 
     n_mels = 64
@@ -107,7 +168,6 @@ def embed_and_plot(processed_dir=OUTPUT_DIR, per_segment=True, reducer="pca"):
 
         # Helper to compute a single latent vector from audio samples
         def audio_to_latent(x):
-            
             S = librosa.feature.melspectrogram(
                 y=x,
                 sr=SR,
@@ -117,9 +177,7 @@ def embed_and_plot(processed_dir=OUTPUT_DIR, per_segment=True, reducer="pca"):
                 power=2.0
             )
             S_db = librosa.power_to_db(S, ref=np.max)
-           
             v = S_db.mean(axis=1)
-          
             v = (v - v.mean()) / (v.std() + 1e-8)
             return v.astype(np.float32)
 
@@ -135,43 +193,84 @@ def embed_and_plot(processed_dir=OUTPUT_DIR, per_segment=True, reducer="pca"):
                 # Optional: pad last, shorter segment (consistent with your main pipeline logic)
                 if len(seg) < seg_len:
                     seg = np.pad(seg, (0, seg_len - len(seg)), mode="constant")
+                
                 v = audio_to_latent(seg)
                 vectors.append(v)
+                audio_segments.append(seg)
                 labels.append(f"{base}_seg{idx}")
+                
+                # Apply feature weighting if enabled
+                if use_weighting:
+                    weighted_v, weights = weighter.weight_features(v, seg, SR)
+                    weighted_vectors.append(weighted_v)
+                    quality_scores.append(weighter.compute_quality_score(seg, SR))
         else:
             # One embedding per file
             v = audio_to_latent(y)
             vectors.append(v)
+            audio_segments.append(y)
             labels.append(base)
+            
+            # Apply feature weighting if enabled
+            if use_weighting:
+                weighted_v, weights = weighter.weight_features(v, y, SR)
+                weighted_vectors.append(weighted_v)
+                quality_scores.append(weighter.compute_quality_score(y, SR))
 
     if len(vectors) < 2:
         print("Not enough embeddings to plot (need at least 2).")
         return
 
-    X = np.stack(vectors, axis=0)  
+    # Choose vectors for visualization
+    if use_weighting and weighted_vectors:
+        X = np.stack(weighted_vectors, axis=0)
+        plot_title = "Weighted Latent Space"
+    else:
+        X = np.stack(vectors, axis=0)
+        plot_title = "Original Latent Space"
 
     # Dimensionality reduction to 2D
     if reducer.lower() == "tsne":
-       
-        reducer_model = TSNE(n_components=2, init="pca", learning_rate="auto", perplexity=min(30, max(5, len(X)//4)), n_iter=1000)
+        reducer_model = TSNE(n_components=2, init="pca", learning_rate="auto", 
+                           perplexity=min(30, max(5, len(X)//4)), n_iter=1000)
         Z = reducer_model.fit_transform(X)
     else:
-       
         reducer_model = PCA(n_components=2, random_state=0)
         Z = reducer_model.fit_transform(X)
 
-    # Plot
-    plt.figure(figsize=(8, 6))
-    plt.scatter(Z[:, 0], Z[:, 1], alpha=0.8)
+    # Create visualization
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
     
-    for (x, y), lab in zip(Z, labels):
-        plt.annotate(lab, (x, y), xytext=(3, 3), textcoords="offset points", fontsize=8, alpha=0.9)
-
-    plt.title("Shared Latent Space of Clean Audio Clippings")
-    plt.xlabel("Component 1")
-    plt.ylabel("Component 2")
+    # Plot 1: Basic scatter plot
+    axes[0].scatter(Z[:, 0], Z[:, 1], alpha=0.8)
+    axes[0].set_title(plot_title)
+    axes[0].set_xlabel("Component 1")
+    axes[0].set_ylabel("Component 2")
+    
+    # Plot 2: Quality-based coloring (if weighting enabled)
+    if use_weighting and quality_scores:
+        scatter = axes[1].scatter(Z[:, 0], Z[:, 1], c=quality_scores, cmap='viridis', alpha=0.8)
+        axes[1].set_title("Quality-Based Coloring")
+        axes[1].set_xlabel("Component 1")
+        axes[1].set_ylabel("Component 2")
+        plt.colorbar(scatter, ax=axes[1], label='Quality Score')
+    else:
+        axes[1].scatter(Z[:, 0], Z[:, 1], alpha=0.8)
+        axes[1].set_title("Latent Space")
+        axes[1].set_xlabel("Component 1")
+        axes[1].set_ylabel("Component 2")
+    
     plt.tight_layout()
     plt.show()
+    
+    # Print quality statistics
+    if use_weighting and quality_scores:
+        print(f"\n=== Quality Analysis ===")
+        print(f"Average Quality: {np.mean(quality_scores):.3f}")
+        print(f"High Quality (>0.7): {sum(1 for s in quality_scores if s > 0.7)}/{len(quality_scores)}")
+        print(f"Low Quality (<0.3): {sum(1 for s in quality_scores if s < 0.3)}/{len(quality_scores)}")
+    
+    return weighter if use_weighting else None
 
 
 
@@ -192,7 +291,8 @@ def main():
         except Exception as e:
             print(f"{fname}: {e}")
     
-    embed_and_plot()  
+    # Run embedding with feature weighting
+    weighter = embed_and_plot(use_weighting=True)
 
 if __name__ == "__main__":
     main()
