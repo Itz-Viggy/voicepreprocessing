@@ -272,8 +272,36 @@ def embed_and_plot(processed_dir=OUTPUT_DIR, per_segment=True, reducer="pca", us
     
     return weighter if use_weighting else None
 
+def compute_file_quality_score(audio_path, weighter):
+    """
+    Compute overall quality score for a processed audio file.
+    Returns value between 0-1 where 0=poor quality, 1=excellent quality.
+    """
+    try:
+        # Load the processed audio
+        audio, _ = librosa.load(audio_path, sr=SR, mono=True)
+        
+        # Segment the audio and compute quality for each segment
+        seg_len = int(SEGMENT_SEC * SR)
+        quality_scores = []
+        
+        for start, end in segment_bounds(len(audio), seg_len):
+            seg = audio[start:min(end, len(audio))]
+            if len(seg) > 0:
+                score = weighter.compute_quality_score(seg, SR)
+                quality_scores.append(score)
+        
+        # Return average quality score across all segments
+        if quality_scores:
+            return np.mean(quality_scores)
+        else:
+            return 0.0
+            
+    except Exception as e:
+        print(f"Error computing quality for {audio_path}: {e}")
+        return 0.0
 
-
+# ...existing code...
 
 def main():
     exts = {".wav", ".mp3"}
@@ -283,16 +311,24 @@ def main():
         print(f"No audio files found in '{INPUT_DIR}'. Supported: {sorted(exts)}")
         return
 
+    # Initialize quality scorer
+    weighter = FeatureWeighter(quality_threshold=0.5)
+    
     for fname in files:
         in_path = os.path.join(INPUT_DIR, fname)
         try:
             out_path = process_file(in_path, OUTPUT_DIR)
             print(f"{fname} -> {out_path}")
+            
+            # Compute and output quality score (0-1 scale)
+            quality_score = compute_file_quality_score(out_path, weighter)
+            print(f"Quality Score: {quality_score:.3f} (0=poor, 1=excellent)")
+            
         except Exception as e:
             print(f"{fname}: {e}")
     
     # Run embedding with feature weighting
-    weighter = embed_and_plot(use_weighting=True)
+    weighter_result = embed_and_plot(use_weighting=True)
 
 if __name__ == "__main__":
     main()
